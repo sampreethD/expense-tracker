@@ -7,7 +7,8 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=IBM+Plex+Sans:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="styles.css?v=5">
+<link rel="stylesheet" href="styles.css?v=6">
+<script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
 <div class="wrap">
@@ -18,12 +19,12 @@
     <div class="logincard">
       <div class="eyebrow">Expense Tracker</div>
       <h1>Sign in once.<br>See it everywhere.</h1>
-      <p class="lead">Your Gmail alerts are parsed in the browser and saved to your own Supabase database,
-         so the laptop, the phone and anything else you open all show the same numbers.</p>
-      <button class="btn bigbtn" id="loginBtn">Continue with Google</button>
-      <p class="fine">Read-only Gmail access · rows stored under your account, protected by row-level security ·
-         nothing is shared with anyone else.</p>
-      <button class="linkbtn" id="setupBtnLogin">Database setup</button>
+      <p class="lead">Your Gmail alerts are read in this browser and saved to your own Supabase database,
+         so the phone and the laptop show the same numbers.</p>
+      <button class="btn bigbtn" id="loginBtn">Sign in with Google</button>
+      <p class="fine">Read-only Gmail access · the Google sign-in returns you straight back to this page ·
+         your transactions are visible only to you.</p>
+      <button class="linkbtn" id="setupBtnLogin">OAuth client ID</button>
     </div>
   </section>
 
@@ -34,8 +35,8 @@
         <h1>Where the money went</h1>
       </div>
       <div class="syncbar">
-        <div class="syncmeta"><span class="who" id="who"></span><br><span id="synced">synced to your account</span></div>
-        <button class="btn ghost" id="reconnectBtn" title="Re-authorise Gmail if the token expired">Reconnect</button>
+        <div class="syncmeta"><span class="who" id="who"></span><br><span>stored in Supabase</span></div>
+        <button class="btn ghost" id="refreshBtn" title="Reload from the database">Refresh</button>
         <button class="btn ghost" id="setupBtn">Setup</button>
         <button class="btn ghost" id="signOutBtn">Sign out</button>
         <button class="btn" id="syncBtn">Sync Gmail</button>
@@ -89,34 +90,29 @@
     </div>
 
     <footer>
-      <span id="version">v2.1.0</span>
-      <span>Edits save to your database and reach every signed-in device</span>
+      <span id="version">v4.0.0</span>
+      <span>Edits save to the database and reach every device you sign in on</span>
     </footer>
   </div>
 
   <section class="setup" id="setup">
-    <h2>Connect your Supabase project</h2>
-    <p>Run <code>supabase.sql</code> in your project's SQL editor first, then paste the two values from
-       <b>Project Settings → API</b>. The anon key is a public key — row-level security is what protects the rows.</p>
+    <h2>Google OAuth client ID</h2>
+    <p>One field, once per browser. From <b>console.cloud.google.com → Credentials → your OAuth client</b>.
+       That client needs the <b>Gmail API</b> enabled and
+       <code id="originHint"></code> under <b>Authorised JavaScript origins</b>, with
+       <code>https://www.googleapis.com/auth/gmail.readonly</code> on its consent screen.</p>
     <div class="row">
-      <input id="sbUrl" placeholder="https://xxxxxxxx.supabase.co" autocomplete="off" spellcheck="false">
-      <input id="sbKey" placeholder="eyJhbGciOi... (anon public key)" autocomplete="off" spellcheck="false">
-      <button class="btn" id="cfgSave">Save</button>
+      <input id="clientIdInput" placeholder="xxxxxxxx.apps.googleusercontent.com" autocomplete="off" spellcheck="false">
+      <button class="btn" id="clientSave">Save</button>
       <button class="btn ghost" id="setupClose">Close</button>
     </div>
   </section>
 
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-<script src="config.js?v=5"></script>
-<script src="parsers.js?v=5"></script>
-<script src="app.js?v=5"></script>
-<script>
-  /* the login screen's setup link opens the same panel */
-  document.getElementById("setupBtnLogin").onclick = function () {
-    document.getElementById("setup").classList.add("open");
-  };
-</script>
+<script>document.getElementById("originHint").textContent = location.origin;</script>
+<script src="config.js?v=6"></script>
+<script src="parsers.js?v=6"></script>
+<script src="app.js?v=6"></script>
 </body>
 </html>
