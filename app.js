@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-  var VERSION = "4.1.0";
+  var VERSION = "4.2.0";
   var SCOPES = "https://www.googleapis.com/auth/gmail.readonly";
   var LS = { clientId: "expense_client_id", month: "expense_month", pending: "expense_pending_sync" };
   var MONTH_NAMES = ["January","February","March","April","May","June","July","August","September","October","November","December"];
@@ -119,6 +119,17 @@
 
   async function patchRow(id, fields) {
     await api("", { method: "PATCH", body: JSON.stringify(Object.assign({ id: id }, fields)) });
+  }
+
+  /* One-time: hand the browser's existing client ID to our own database, so it can be
+     baked into config.js and no device ever has to ask for it again. */
+  async function reportClientId() {
+    try {
+      if (!STATE.clientId || !STATE.token) return;
+      if (localStorage.getItem("expense_client_id_reported") === STATE.clientId) return;
+      await api("?meta=client_id", { method: "POST", body: JSON.stringify({ clientId: STATE.clientId }) });
+      localStorage.setItem("expense_client_id_reported", STATE.clientId);
+    } catch (e) { /* never block sign-in on this */ }
   }
 
   /* ---------------------------------------------------------------- gmail */
@@ -546,6 +557,7 @@
     try {
       await ensureToken(true);
       showApp();
+      reportClientId();
       status("Signed in. Loading your transactions…");
       await loadAll();
       CURRENT = CURRENT || latestMonth();
