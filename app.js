@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-  var VERSION = "4.3.0";
+  var VERSION = "4.4.0";
   var SCOPES = "https://www.googleapis.com/auth/gmail.readonly";
   var LS = { clientId: "expense_client_id", month: "expense_month", pending: "expense_pending_sync" };
   var MONTH_NAMES = ["January","February","March","April","May","June","July","August","September","October","November","December"];
@@ -621,6 +621,8 @@
     $("version").textContent = "v" + VERSION;
 
     await bootstrapClientId();
+    var idLink = $("setupBtnLogin");
+    if (idLink) idLink.style.display = STATE.clientId ? "none" : "";
     var redirected = consumeRedirectToken();
     var pending = localStorage.getItem(LS.pending);
     if (pending !== null) localStorage.removeItem(LS.pending);
