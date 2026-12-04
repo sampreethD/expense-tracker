@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-  var VERSION = "4.2.0";
+  var VERSION = "4.3.0";
   var SCOPES = "https://www.googleapis.com/auth/gmail.readonly";
   var LS = { clientId: "expense_client_id", month: "expense_month", pending: "expense_pending_sync" };
   var MONTH_NAMES = ["January","February","March","April","May","June","July","August","September","October","November","December"];
@@ -39,6 +39,20 @@
     STATE.fnUrl = c.fn || "";
     STATE.clientId = localStorage.getItem(LS.clientId) || c.clientId || "";
     return STATE;
+  }
+
+  /* Fetch the app's own client ID from our backend, so no browser ever asks for it. */
+  async function bootstrapClientId() {
+    if (STATE.clientId || !STATE.fnUrl) return STATE.clientId;
+    try {
+      var res = await fetch(STATE.fnUrl + "?config=1");
+      var body = await res.json();
+      if (body && body.clientId) {
+        STATE.clientId = body.clientId;
+        localStorage.setItem(LS.clientId, body.clientId);
+      }
+    } catch (e) { /* fall through to the setup panel */ }
+    return STATE.clientId;
   }
 
   /* ---------------------------------------------------------------- auth */
@@ -577,7 +591,7 @@
     if (force) $("setupClose").style.display = "none";
   }
 
-  function init() {
+  async function init() {
     loadConfig();
     $("loginBtn").onclick = signIn;
     $("signOutBtn").onclick = function () { STATE.token = null; STATE.tokenExpiry = 0; showLogin(); };
@@ -606,6 +620,7 @@
     });
     $("version").textContent = "v" + VERSION;
 
+    await bootstrapClientId();
     var redirected = consumeRedirectToken();
     var pending = localStorage.getItem(LS.pending);
     if (pending !== null) localStorage.removeItem(LS.pending);
