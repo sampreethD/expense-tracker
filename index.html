@@ -7,99 +7,115 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=IBM+Plex+Sans:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="styles.css?v=1">
-<script src="https://accounts.google.com/gsi/client" async defer></script>
+<link rel="stylesheet" href="styles.css?v=3">
 </head>
 <body>
 <div class="wrap">
 
-<header>
-  <div>
-    <div class="eyebrow">Expense Tracker &middot; live</div>
-    <h1>Where the money went</h1>
-  </div>
-  <div class="syncbar">
-    <div class="syncmeta" id="syncmeta">not synced yet</div>
-    <button class="btn ghost" id="setupBtn">Setup</button>
-    <button class="btn" id="syncBtn">Sync Gmail</button>
-  </div>
-</header>
+  <div class="status" id="status"></div>
 
-<div class="status" id="status"></div>
+  <section class="login" id="login">
+    <div class="logincard">
+      <div class="eyebrow">Expense Tracker</div>
+      <h1>Sign in once.<br>See it everywhere.</h1>
+      <p class="lead">Your Gmail alerts are parsed in the browser and saved to your own Supabase database,
+         so the laptop, the phone and anything else you open all show the same numbers.</p>
+      <button class="btn bigbtn" id="loginBtn">Continue with Google</button>
+      <p class="fine">Read-only Gmail access · rows stored under your account, protected by row-level security ·
+         nothing is shared with anyone else.</p>
+      <button class="linkbtn" id="setupBtnLogin">Database setup</button>
+    </div>
+  </section>
 
-<section class="setup" id="setup">
-  <h2>One-time setup: a Google OAuth client ID</h2>
-  <p>This page talks to Gmail directly from your browser. There is no server, so it needs its own
-     Google client ID — a public identifier, safe to keep in this page.</p>
-  <ol>
-    <li>Open <code>console.cloud.google.com</code> &rarr; create a project (any name) &rarr; <b>APIs &amp; Services &rarr; Library</b> &rarr; enable <b>Gmail API</b>.</li>
-    <li><b>OAuth consent screen</b> &rarr; External &rarr; add your own Gmail address as a <b>test user</b>.</li>
-    <li><b>Credentials &rarr; Create credentials &rarr; OAuth client ID &rarr; Web application</b>.</li>
-    <li>Under <b>Authorised JavaScript origins</b> add exactly: <code id="originHint"></code></li>
-    <li>Copy the client ID (ends in <code>.apps.googleusercontent.com</code>) and paste it below.</li>
-  </ol>
-  <div class="row">
-    <input id="clientIdInput" placeholder="xxxxxxxx.apps.googleusercontent.com" autocomplete="off" spellcheck="false">
-    <button class="btn" id="clientSave">Save</button>
-    <button class="btn ghost" id="setupClose">Close</button>
-  </div>
-  <p style="margin-top:12px;font-size:12px">Scope requested: <code>gmail.readonly</code> — read-only, and the token never leaves this browser.</p>
-</section>
+  <div id="app" class="hidden">
+    <header>
+      <div>
+        <div class="eyebrow">Expense Tracker &middot; live</div>
+        <h1>Where the money went</h1>
+      </div>
+      <div class="syncbar">
+        <div class="syncmeta"><span class="who" id="who"></span><br><span id="synced">synced to your account</span></div>
+        <button class="btn ghost" id="reconnectBtn" title="Re-authorise Gmail if the token expired">Reconnect</button>
+        <button class="btn ghost" id="setupBtn">Setup</button>
+        <button class="btn ghost" id="signOutBtn">Sign out</button>
+        <button class="btn" id="syncBtn">Sync Gmail</button>
+      </div>
+    </header>
 
-<nav class="months"><div class="months-inner" id="months"></div></nav>
+    <nav class="months"><div class="months-inner" id="months"></div></nav>
 
-<section class="hero">
-  <div class="card card--hero">
-    <div class="label" id="heroLabel">Total spent</div>
-    <div class="big"><span class="cur">&#8377;</span><span id="heroTotal">0</span></div>
-    <div class="sub" id="heroSub">&nbsp;</div>
-  </div>
-  <div class="card">
-    <div class="label">All synced months</div>
-    <div class="big" style="font-size:clamp(24px,3.2vw,32px)"><span class="cur">&#8377;</span><span id="yearTotal">0</span></div>
-    <div class="sub" id="yearSub">&nbsp;</div>
-  </div>
-</section>
+    <section class="hero">
+      <div class="card card--hero">
+        <div class="label" id="heroLabel">Total spent</div>
+        <div class="big"><span class="cur">&#8377;</span><span id="heroTotal">0</span></div>
+        <div class="sub" id="heroSub">&nbsp;</div>
+      </div>
+      <div class="card">
+        <div class="label">All synced months</div>
+        <div class="big" style="font-size:clamp(24px,3.2vw,32px)"><span class="cur">&#8377;</span><span id="yearTotal">0</span></div>
+        <div class="sub" id="yearSub">&nbsp;</div>
+      </div>
+    </section>
 
-<section class="kpis" id="kpis"></section>
+    <section class="kpis" id="kpis"></section>
 
-<div class="grid2">
-  <div class="card">
-    <div class="sec-head"><h2>By category</h2><span class="hint" id="catHint">share of spend</span></div>
-    <div id="cats"></div>
+    <div class="grid2">
+      <div class="card">
+        <div class="sec-head"><h2>By category</h2><span class="hint" id="catHint">share of spend</span></div>
+        <div id="cats"></div>
+      </div>
+      <div class="card">
+        <div class="sec-head"><h2>Day by day</h2><span class="hint" id="dayHint">spend per day</span></div>
+        <div class="daily" id="daily"></div>
+        <div class="axis"><span id="axisA">1</span><span id="axisB">30</span></div>
+      </div>
+    </div>
+
+    <div class="tablewrap">
+      <div class="tools">
+        <input id="q" type="search" placeholder="Search merchant or category...">
+        <select id="catFilter"><option value="">All categories</option></select>
+        <span class="count" id="count"></span>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead><tr>
+            <th>Date</th><th>Merchant</th><th>Category</th><th>Method</th><th>Account</th>
+            <th style="text-align:right">Amount</th><th></th>
+          </tr></thead>
+          <tbody id="tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <footer>
+      <span id="version">v2.0.0</span>
+      <span>Edits save to your database and reach every signed-in device</span>
+    </footer>
   </div>
-  <div class="card">
-    <div class="sec-head"><h2>Day by day</h2><span class="hint" id="dayHint">spend per day</span></div>
-    <div class="daily" id="daily"></div>
-    <div class="axis"><span id="axisA">1</span><span id="axisB">30</span></div>
-  </div>
+
+  <section class="setup" id="setup">
+    <h2>Connect your Supabase project</h2>
+    <p>Run <code>supabase.sql</code> in your project's SQL editor first, then paste the two values from
+       <b>Project Settings → API</b>. The anon key is a public key — row-level security is what protects the rows.</p>
+    <div class="row">
+      <input id="sbUrl" placeholder="https://xxxxxxxx.supabase.co" autocomplete="off" spellcheck="false">
+      <input id="sbKey" placeholder="eyJhbGciOi... (anon public key)" autocomplete="off" spellcheck="false">
+      <button class="btn" id="cfgSave">Save</button>
+      <button class="btn ghost" id="setupClose">Close</button>
+    </div>
+  </section>
+
 </div>
 
-<div class="tablewrap">
-  <div class="tools">
-    <input id="q" type="search" placeholder="Search merchant or category...">
-    <select id="catFilter"><option value="">All categories</option></select>
-    <span class="count" id="count"></span>
-  </div>
-  <div class="scroll">
-    <table>
-      <thead><tr>
-        <th>Date</th><th>Merchant</th><th>Category</th><th>Method</th><th>Account</th>
-        <th style="text-align:right">Amount</th><th></th>
-      </tr></thead>
-      <tbody id="tbody"></tbody>
-    </table>
-  </div>
-</div>
-
-<footer>
-  <span id="version">v1.0.0</span>
-  <span>Read-only Gmail access &middot; edits stay in this browser</span>
-</footer>
-
-</div>
-<script>document.getElementById("originHint").textContent = location.origin;</script>
-<script src="parsers.js?v=1"></script>
-<script src="app.js?v=1"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="parsers.js?v=3"></script>
+<script src="app.js?v=3"></script>
+<script>
+  /* the login screen's setup link opens the same panel */
+  document.getElementById("setupBtnLogin").onclick = function () {
+    document.getElementById("setup").classList.add("open");
+  };
+</script>
 </body>
 </html>

@@ -1,43 +1,56 @@
-# expense
+# expense-tracker
 
-A browser-only expense tracker for Gmail bank / UPI alerts.
+A multi-device expense tracker for Gmail bank / UPI alerts.
 
-No server, no build step, no data in this repo. The page asks Google for read-only
-Gmail access with **your** login, pulls the alerts straight from the Gmail API,
-parses them, and renders the dashboard. Everything you edit — amounts, categories,
-merchant names, hidden rows — is stored in your browser's `localStorage`.
+Sign in once with Google. The page reads your alert emails, parses them, and saves every
+transaction to **your own Supabase Postgres table**. Open it on the phone, the laptop or
+anything else — same rows, same edits, because they all read the same database.
 
-Live: https://sampreethd.github.io/expense/
+Static site: no server, no build step, no data in this repo.
 
-## Setup (once)
+Version 2.0.0
 
-1. `console.cloud.google.com` → new project → **APIs & Services → Library** → enable **Gmail API**.
-2. **OAuth consent screen** → External → add your own Gmail address under **Test users**.
-3. **Credentials → Create credentials → OAuth client ID → Web application**.
-4. **Authorised JavaScript origins**: `https://sampreethd.github.io`
-   (add `http://127.0.0.1:8087` too if you want to run it locally).
-5. Open the site, click **Setup**, paste the client ID (ends in `.apps.googleusercontent.com`), Save.
-6. Click **Sync Gmail** — approve the read-only Gmail prompt.
+## What it does
 
-## Using it
+- **Google SSO** through Supabase Auth. One tap, and the same Google token is reused to read Gmail.
+- **Gmail → rows**: HDFC UPI, HDFC account, HDFC card, SBI, YES Bank and HDFC FD advice mails are parsed in the browser.
+- **Saved to Postgres**: `public.tx`, one row per message, protected by row-level security so only you can read or write your rows.
+- **Editable everywhere**: amount, merchant and category are editable in the table; **hide** removes a row from the totals. Edits are marked `manual`, so a later sync never overwrites them.
+- **Live**: a Postgres realtime subscription refreshes other open devices when something changes.
+- FD bookings arrive with no amount (HDFC puts the value only inside the password-protected PDF advice) and sit as *amount pending* until you fill them in.
 
-- Pick a month chip, then **Sync Gmail** to fetch that month. Each sync caches the rows locally, so the page opens instantly next time.
-- **Amount**, **merchant** and **category** are editable in the table; press Enter or click away to save.
-- FD booking mails arrive with no amount (HDFC puts the value only in the encrypted PDF advice), so they show as *amount pending* until you type it in.
-- **hide** removes a row from the table and the totals, and keeps it out on future syncs.
+## Setup
+
+### 1. Supabase project
+1. `supabase.com` → new project (free tier is enough).
+2. **SQL Editor → New query**, paste all of `supabase.sql`, **Run**. That creates the table, the index, row-level security and the realtime publication.
+
+### 2. Google sign-in through Supabase
+1. Supabase → **Authentication → Providers → Google** → enable.
+2. Paste your Google **Client ID** and **Client Secret** (the same OAuth client you already made for this app).
+3. Copy the callback URL Supabase shows — `https://<project-ref>.supabase.co/auth/v1/callback` — and add it to that Google client under **Authorised redirect URIs**.
+4. In Google Cloud → **Data Access**, make sure `https://www.googleapis.com/auth/gmail.readonly` is listed for the consent screen, and that your Gmail address is under **Audience → Test users**. This is what lets the app read Gmail after login.
+5. Supabase → **Authentication → URL Configuration**: Site URL `https://sampreethd.github.io/expense-tracker/`, and add the same under **Redirect URLs**.
+
+### 3. The page
+1. Open the site → **Database setup** → paste the **Project URL** and **anon public key** from Supabase → **Project Settings → API** → Save.
+2. **Continue with Google**, approve read-only Gmail, then **Sync Gmail** for the month you want.
+3. Repeat the sign-in on any other device — the rows are already there.
 
 ## Files
 
 | File | What it is |
 |---|---|
-| `index.html` | page shell |
+| `index.html` | login gate + dashboard shell |
+| `app.js` | auth, Gmail fetch, Supabase reads/writes, rendering, editing |
+| `parsers.js` | email parsers, shared with the Python tracker and tested against real alert formats |
 | `styles.css` | styling, light + dark |
-| `parsers.js` | the email parsers (shared with the Python tracker, tested against real alert formats) |
-| `app.js` | Gmail API calls, local storage, dashboard rendering, editing |
+| `supabase.sql` | table, RLS policy, realtime publication — run once |
 
 ## Notes
 
-- Scope requested: `https://www.googleapis.com/auth/gmail.readonly`. Read-only; the token lives in memory and is never sent anywhere but Google.
-- Account numbers are never shown — the account column is masked.
-- Your transactions never enter this repository; the page fetches them at runtime.
-- Clearing site data in your browser clears the cache and your edits (Gmail still has the source data).
+- The anon key is public by design; row-level security (`auth.uid() = user_id`) is what keeps rows private.
+- Account numbers are masked in the UI; Gmail message IDs never leave the browser except as the primary key of your own rows.
+- The Google access token lives in the browser session and expires hourly — click **Reconnect** when a sync reports an expired token.
+- `localStorage` holds only the Supabase URL/key and your last selected month. All transactions live in Postgres.
+- Clearing site data does not lose anything; signing in again reloads the rows.

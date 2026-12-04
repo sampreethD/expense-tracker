@@ -1,24 +1,21 @@
-/* Expense Tracker - browser edition.
-   Fetches Gmail alerts with the Gmail API using your own Google login,
-   parses them with parsers.js, and keeps your edits in localStorage.
-   Nothing is sent to any server: there is no server. */
+/* Expense Tracker - Supabase edition.
+   Login: Google SSO through Supabase Auth (the same token is reused for Gmail read).
+   Data:  Postgres table public.tx, row-level security keyed on auth.uid().
+   Sync:  Gmail API -> parse -> upsert -> every signed-in device reads the same rows. */
 (function () {
   "use strict";
 
-  var VERSION = "1.0.0";
-  var SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
-  var LS = {
-    clientId: "expense_client_id",
-    rows: "expense_rows_v1",
-    over: "expense_over_v1"
-  };
+  var VERSION = "2.0.0";
+  var SCOPE_MAIL = "https://www.googleapis.com/auth/gmail.readonly";
+  var LS = { cfg: "expense_supabase_cfg", month: "expense_month", pending: "expense_pending_sync" };
   var MONTH_NAMES = ["January","February","March","April","May","June","July","August","September","October","November","December"];
   var CONCURRENCY = 6;
+  var TABLE = "tx";
 
-  var STATE = { months: {}, clientId: "", token: null, tokenExpiry: 0, syncing: false };
+  var STATE = { cfg: null, sb: null, session: null, gmailToken: null, rows: [], months: {}, syncing: false, booted: false };
   var ROWS = [], CURRENT = "", filterQ = "", filterCat = "";
 
-  /* ---------------------------------------------------------------- utils */
+  /* ---------------------------------------------------------------- helpers */
   var $ = function (id) { return document.getElementById(id); };
   var inr = function (n) { return "₹" + Math.round(n).toLocaleString("en-IN"); };
   var inr2 = function (n) { return "₹" + n.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); };
@@ -28,39 +25,78 @@
 
   function status(msg, kind) {
     var el = $("status");
+    if (!el) return;
     el.textContent = msg || "";
     el.className = "status" + (msg ? " on" : "") + (kind ? " " + kind : "");
-    if (kind === "ok") setTimeout(function () { el.className = "status"; }, 7000);
+    if (kind === "ok") setTimeout(function () { el.className = "status"; }, 6000);
   }
 
-  function store(key, val) { try { localStorage.setItem(key, JSON.stringify(val)); } catch (e) { status("Could not save locally: " + e.message, "err"); } }
-  function read(key, fallback) { try { var v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; } catch (e) { return fallback; } }
+  /* ---------------------------------------------------------------- config */
+  function readConfig() {
+    if (window.EXPENSE_CONFIG && window.EXPENSE_CONFIG.url && window.EXPENSE_CONFIG.key) return window.EXPENSE_CONFIG;
+    try {
+      var raw = localStorage.getItem(LS.cfg);
+      if (raw) {
+        var c = JSON.parse(raw);
+        if (c.url && c.key) return c;
+      }
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  function saveConfig(url, key) {
+    var cfg = { url: url.replace(/\/+$/, ""), key: key };
+    localStorage.setItem(LS.cfg, JSON.stringify(cfg));
+    STATE.cfg = cfg;
+    return cfg;
+  }
+
+  /* ---------------------------------------------------------------- auth */
+  function signIn() {
+    if (!STATE.sb) return;
+    STATE.sb.auth.signInWithOAuth({
+      provider: "google",
+      options: {
+        scopes: SCOPE_MAIL,
+        queryParams: { access_type: "offline", prompt: "consent" },
+        redirectTo: location.origin + location.pathname
+      }
+    });
+  }
+
+  async function signOut() {
+    try { await STATE.sb.auth.signOut(); } catch (e) { /* ignore */ }
+    STATE.session = null;
+    STATE.gmailToken = null;
+    STATE.rows = [];
+    showLogin();
+  }
+
+  function showLogin() {
+    $("login").classList.add("open");
+    $("app").classList.add("hidden");
+    $("who").textContent = "";
+  }
+
+  function showApp(session) {
+    $("login").classList.remove("open");
+    $("app").classList.remove("hidden");
+    var email = (session.user && session.user.email) || "signed in";
+    $("who").textContent = email;
+  }
 
   /* ---------------------------------------------------------------- gmail */
-  function loadClientId() {
-    STATE.clientId = localStorage.getItem(LS.clientId) || window.EXPENSE_CLIENT_ID || "";
-    return STATE.clientId;
-  }
-
-  function ensureToken(interactive) {
-    return new Promise(function (resolve, reject) {
-      if (STATE.token && Date.now() < STATE.tokenExpiry - 30000) return resolve(STATE.token);
-      if (!STATE.clientId) return reject(new Error("No Google OAuth client ID set. Open Setup and paste one."));
-      if (!window.google || !google.accounts || !google.accounts.oauth2) {
-        return reject(new Error("Google sign-in library did not load. Check your connection and reload."));
-      }
-      var client = google.accounts.oauth2.initTokenClient({
-        client_id: STATE.clientId,
-        scope: SCOPE,
-        callback: function (resp) {
-          if (resp.error) return reject(new Error("Google sign-in failed: " + resp.error));
-          STATE.token = resp.access_token;
-          STATE.tokenExpiry = Date.now() + (Number(resp.expires_in || 3600) * 1000);
-          resolve(STATE.token);
-        }
-      });
-      client.requestAccessToken({ prompt: interactive ? "consent" : "" });
+  async function gmailGet(path) {
+    if (!STATE.gmailToken) throw new Error("Google read token is missing or expired — click Reconnect Google.");
+    var res = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/" + path, {
+      headers: { Authorization: "Bearer " + STATE.gmailToken }
     });
+    if (res.status === 401) throw new Error("Google token expired — click Reconnect Google, then Sync again.");
+    if (!res.ok) {
+      var body = await res.text();
+      throw new Error("Gmail API " + res.status + ": " + body.slice(0, 180));
+    }
+    return res.json();
   }
 
   function b64urlDecode(data) {
@@ -68,8 +104,7 @@
     var s = data.replace(/-/g, "+").replace(/_/g, "/");
     while (s.length % 4) s += "=";
     try {
-      var bin = atob(s);
-      var bytes = new Uint8Array(bin.length);
+      var bin = atob(s), bytes = new Uint8Array(bin.length);
       for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
       return new TextDecoder("utf-8").decode(bytes);
     } catch (e) { return ""; }
@@ -80,7 +115,7 @@
     (function walk(part) {
       if (!part) return;
       var mime = part.mimeType || "";
-      if (part.filename) return;                                  // skip attachments
+      if (part.filename) return;
       if (part.body && part.body.data) {
         if (mime === "text/html") out.html += b64urlDecode(part.body.data);
         else if (mime === "text/plain") out.text += b64urlDecode(part.body.data);
@@ -95,18 +130,6 @@
       if (headers[i].name.toLowerCase() === name.toLowerCase()) return headers[i].value;
     }
     return "";
-  }
-
-  async function gmailGet(path, token) {
-    var res = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/" + path, {
-      headers: { Authorization: "Bearer " + token }
-    });
-    if (res.status === 401) { STATE.token = null; throw new Error("Google session expired — click Sync again."); }
-    if (!res.ok) {
-      var body = await res.text();
-      throw new Error("Gmail API " + res.status + ": " + body.slice(0, 200));
-    }
-    return res.json();
   }
 
   function monthWindow(key) {
@@ -129,50 +152,91 @@
     await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run));
   }
 
+  async function fetchMonthFromGmail(key) {
+    var win = monthWindow(key);
+    var ids = [];
+    for (var s = 0; s < EP.SOURCES.length; s++) {
+      var src = EP.SOURCES[s][0], q = EP.SOURCES[s][1];
+      var pageToken = null, pages = 0;
+      do {
+        var url = "messages?maxResults=100&q=" + encodeURIComponent(win + " " + q) + (pageToken ? "&pageToken=" + pageToken : "");
+        var list = await gmailGet(url);
+        (list.messages || []).forEach(function (m) { ids.push({ id: m.id, source: src }); });
+        pageToken = list.nextPageToken;
+        pages++;
+      } while (pageToken && pages < 5);
+    }
+    var seen = {}, todo = ids.filter(function (m) { return seen[m.id] ? false : (seen[m.id] = true); });
+    status("Reading " + todo.length + " messages from Gmail…");
+    var rows = [];
+    await pool(todo, async function (item) {
+      var msg = await gmailGet("messages/" + item.id + "?format=full");
+      var headers = msg.payload ? msg.payload.headers : [];
+      var parsed = {
+        id: item.id,
+        subject: headerValue(headers, "Subject"),
+        date: new Date(Number(msg.internalDate || Date.now())).toISOString(),
+        body: partBody(msg.payload)
+      };
+      var row = item.source === "HDFC FD" ? EP.extractFd(parsed, item.source) : EP.extract(parsed, item.source);
+      if (row) rows.push(row);
+    }, CONCURRENCY, function (d, t) { status("Reading messages… " + d + "/" + t); });
+    return EP.dedupe(rows);
+  }
+
+  /* ---------------------------------------------------------------- database */
+  function dbRows(rows) {
+    return rows.map(function (r) {
+      return {
+        msg_id: r.id, date: r.date, amount: r.amount, type: r.type,
+        merchant: r.merchant || "", category: r.category || "Other",
+        account: r.account || "", method: r.method || "", ref: r.ref || "",
+        subject: r.subject || ""
+      };
+    });
+  }
+
+  async function loadAll(quiet) {
+    var res = await STATE.sb.from(TABLE).select("*").eq("ignored", false).order("date", { ascending: true });
+    if (res.error) throw new Error("Database read failed: " + res.error.message);
+    STATE.rows = (res.data || []).map(function (r) {
+      return {
+        id: r.msg_id, date: r.date, amount: r.amount === null ? null : Number(r.amount),
+        type: r.type, merchant: r.merchant, category: r.category, method: r.method,
+        account: r.account, manual: !!r.manual
+      };
+    });
+    rebuildMonths();
+    if (!CURRENT) CURRENT = latestMonth();
+    ROWS = STATE.rows.filter(function (r) { return r.date.slice(0, 7) === CURRENT; });
+    if (!quiet) renderAll();
+  }
+
   async function syncMonth(key) {
     if (STATE.syncing) return;
+    if (!STATE.session) { showLogin(); return; }
     STATE.syncing = true;
     var btn = $("syncBtn");
     btn.disabled = true;
     btn.textContent = "Syncing…";
     try {
-      var token = await ensureToken(true);
-      var win = monthWindow(key);
-      var ids = [];
-      status("Listing alerts for " + key + "…");
-      for (var s = 0; s < EP.SOURCES.length; s++) {
-        var src = EP.SOURCES[s][0], q = EP.SOURCES[s][1];
-        var pageToken = null, pages = 0;
-        do {
-          var url = "messages?maxResults=100&q=" + encodeURIComponent(win + " " + q) + (pageToken ? "&pageToken=" + pageToken : "");
-          var list = await gmailGet(url, token);
-          (list.messages || []).forEach(function (m) { ids.push({ id: m.id, source: src }); });
-          pageToken = list.nextPageToken;
-          pages++;
-        } while (pageToken && pages < 5);
-      }
-      var uniq = {}, todo = ids.filter(function (m) { return uniq[m.id] ? false : (uniq[m.id] = true); });
-      status("Reading " + todo.length + " messages…");
-      var rows = [];
-      await pool(todo, async function (item) {
-        var msg = await gmailGet("messages/" + item.id + "?format=full", token);
-        var headers = msg.payload ? msg.payload.headers : [];
-        var parsed = {
-          id: item.id,
-          subject: headerValue(headers, "Subject"),
-          date: new Date(Number(msg.internalDate || Date.now())).toISOString(),
-          body: partBody(msg.payload)
-        };
-        var row = item.source === "HDFC FD" ? EP.extractFd(parsed, item.source) : EP.extract(parsed, item.source);
-        if (row) rows.push(row);
-      }, CONCURRENCY, function (d, t) { status("Reading messages… " + d + "/" + t); });
+      var fresh = await fetchMonthFromGmail(key);
 
-      var cache = read(LS.rows, {});
-      cache[key] = { rows: EP.dedupe(rows), at: new Date().toISOString() };
-      store(LS.rows, cache);
-      rebuildMonths();
-      status("Synced " + key + ": " + cache[key].rows.length + " transactions found.", "ok");
-      await loadMonth(key);
+      // never overwrite a row the user has edited by hand
+      var existing = await STATE.sb.from(TABLE).select("msg_id,manual").eq("manual", true)
+        .gte("date", key + "-01").lte("date", key + "-31");
+      if (existing.error) throw new Error("Database read failed: " + existing.error.message);
+      var locked = {};
+      (existing.data || []).forEach(function (r) { locked[r.msg_id] = true; });
+      var toWrite = dbRows(fresh.filter(function (r) { return !locked[r.id]; }));
+
+      if (toWrite.length) {
+        status("Saving " + toWrite.length + " transactions…");
+        var up = await STATE.sb.from(TABLE).upsert(toWrite, { onConflict: "user_id,msg_id" });
+        if (up.error) throw new Error("Database write failed: " + up.error.message);
+      }
+      await loadAll();
+      status("Synced " + key + ": " + fresh.length + " transactions found, " + toWrite.length + " written. Now on every device.", "ok");
     } catch (e) {
       status("Sync failed: " + e.message, "err");
     } finally {
@@ -182,44 +246,33 @@
     }
   }
 
-  /* ---------------------------------------------------------------- data */
-  function overrides() { return read(LS.over, {}); }
-
-  function rowsFor(key) {
-    var cache = read(LS.rows, {});
-    var base = (cache[key] && cache[key].rows) || [];
-    var over = overrides();
-    return base.map(function (r) {
-      var o = over[r.id];
-      var row = Object.assign({}, r);
-      if (o) {
-        if (o.amount !== undefined) row.amount = o.amount;
-        if (o.category !== undefined) row.category = o.category;
-        if (o.merchant !== undefined) row.merchant = o.merchant;
-        if (o.ignored) row.ignored = true;
-        row.manual = true;
-      }
-      return row;
-    }).filter(function (r) { return !r.ignored; });
+  async function patchRow(id, fields) {
+    var res = await STATE.sb.from(TABLE).update(Object.assign({ manual: true, updated_at: new Date().toISOString() }, fields))
+      .eq("msg_id", id);
+    if (res.error) throw new Error(res.error.message);
   }
 
+  /* ---------------------------------------------------------------- derived */
   function rebuildMonths() {
-    var cache = read(LS.rows, {});
     var months = {};
-    Object.keys(cache).forEach(function (k) {
-      var rows = rowsFor(k);
-      var deb = rows.filter(function (r) { return r.type === "Debit"; });
-      months[k] = {
-        total: deb.reduce(function (s, r) { return s + (r.amount || 0); }, 0),
-        count: deb.length,
-        blank: deb.filter(function (r) { return r.amount === null; }).length,
-        at: cache[k].at
-      };
+    STATE.rows.forEach(function (r) {
+      var k = r.date.slice(0, 7);
+      var m = months[k] || (months[k] = { total: 0, count: 0, blank: 0, credits: 0 });
+      if (r.type === "Debit") {
+        m.count++;
+        if (r.amount === null) m.blank++; else m.total += r.amount;
+      } else {
+        m.credits += r.amount || 0;
+      }
     });
     STATE.months = months;
   }
 
-  /* ---------------------------------------------------------------- render */
+  function latestMonth() {
+    var keys = Object.keys(STATE.months).sort();
+    return keys.length ? keys[keys.length - 1] : new Date().toISOString().slice(0, 7);
+  }
+
   function stats() {
     var deb = ROWS.filter(function (r) { return r.type === "Debit"; });
     var priced = deb.filter(function (r) { return r.amount !== null; });
@@ -236,6 +289,7 @@
     };
   }
 
+  /* ---------------------------------------------------------------- render */
   function renderMonths() {
     var el = $("months");
     el.innerHTML = "";
@@ -247,7 +301,7 @@
       b.className = "chip" + (m ? "" : " empty");
       b.setAttribute("aria-selected", k === CURRENT ? "true" : "false");
       b.innerHTML = name.slice(0, 3) + "<small>" + (m ? short(m.total) : "—") + "</small>";
-      b.onclick = function () { CURRENT = k; loadMonth(k); };
+      b.onclick = function () { CURRENT = k; ROWS = STATE.rows.filter(function (r) { return r.date.slice(0, 7) === CURRENT; }); renderAll(); };
       el.appendChild(b);
     });
     var active = el.querySelector('[aria-selected="true"]');
@@ -260,8 +314,7 @@
     $("heroLabel").textContent = MONTH_NAMES[m - 1] + " " + y + " · total spent";
     $("heroTotal").textContent = Math.round(st.total).toLocaleString("en-IN");
     var keys = Object.keys(STATE.months).sort();
-    var idx = keys.indexOf(CURRENT);
-    var delta = "";
+    var idx = keys.indexOf(CURRENT), delta = "";
     if (idx > 0) {
       var prev = STATE.months[keys[idx - 1]];
       if (prev && prev.total > 0) {
@@ -279,7 +332,7 @@
     var yearTotal = Object.keys(STATE.months).reduce(function (s, k) { return s + STATE.months[k].total; }, 0);
     var count = Object.keys(STATE.months).reduce(function (s, k) { return s + STATE.months[k].count; }, 0);
     $("yearTotal").textContent = Math.round(yearTotal).toLocaleString("en-IN");
-    $("yearSub").textContent = count + " transactions across " + Object.keys(STATE.months).length + " synced months";
+    $("yearSub").textContent = count + " transactions across " + Object.keys(STATE.months).length + " months · synced to your account";
   }
 
   function renderKpis() {
@@ -349,7 +402,7 @@
             EP.CAT_NAMES.map(function (c) { return '<option' + (c === r.category ? " selected" : "") + '>' + esc(c) + '</option>'; }).join("") +
           '</select></td>' +
           '<td class="dim">' + esc(r.method) + '</td>' +
-          '<td class="dim">' + esc(r.account ? "••••" : "—") + '</td>' +
+          '<td class="dim">' + (r.account ? "••••" : "—") + '</td>' +
           '<td class="num"><input class="cell amount' + (pending ? " blank" : "") + '" inputmode="decimal" data-field="amount" value="' +
             (pending ? "" : r.amount) + '" placeholder="amount pending" aria-label="Amount"></td>' +
           '<td class="rowend">' + (r.manual ? '<span class="manual-dot" title="edited by you"></span>' : '') +
@@ -371,93 +424,126 @@
   function renderAll() { renderMonths(); renderHero(); renderKpis(); renderCats(); renderDaily(); renderTable(); }
 
   /* ---------------------------------------------------------------- edits */
-  function saveCell(el) {
+  async function saveCell(el) {
     var id = el.closest("tr").dataset.id;
     var field = el.dataset.field;
-    var over = overrides();
-    var o = over[id] || {};
+    var fields = {};
     if (field === "amount") {
       var raw = el.value.trim();
-      if (raw === "") o.amount = null;
+      if (raw === "") fields.amount = null;
       else {
         var val = Number(raw.replace(/,/g, "").replace(/[₹\s]/g, ""));
         if (!isFinite(val) || val < 0) { status("Amount must be a number.", "err"); el.value = ""; return; }
-        o.amount = Math.round(val * 100) / 100;
+        fields.amount = Math.round(val * 100) / 100;
       }
-    } else if (field === "category") {
-      o.category = el.value;
-    } else if (field === "merchant") {
-      o.merchant = el.value.trim().slice(0, 80);
+    } else if (field === "category") fields.category = el.value;
+    else if (field === "merchant") fields.merchant = el.value.trim().slice(0, 80);
+
+    var row = STATE.rows.find(function (r) { return r.id === id; });
+    var before = row ? Object.assign({}, row) : null;
+    if (row) { Object.assign(row, fields, { manual: true }); }
+    rebuildMonths();
+    ROWS = STATE.rows.filter(function (r) { return r.date.slice(0, 7) === CURRENT; });
+    renderAll();
+    try {
+      await patchRow(id, fields);
+      var f = $("f-" + id);
+      if (f) { f.classList.add("on"); setTimeout(function () { f.classList.remove("on"); }, 1400); }
+      status("Saved to your account — visible on every device.", "ok");
+    } catch (e) {
+      if (row && before) Object.assign(row, before);
+      rebuildMonths();
+      ROWS = STATE.rows.filter(function (r) { return r.date.slice(0, 7) === CURRENT; });
+      renderAll();
+      status("Could not save: " + e.message, "err");
     }
-    o.updatedAt = new Date().toISOString();
-    over[id] = o;
-    store(LS.over, over);
-    var row = ROWS.find(function (r) { return r.id === id; });
-    if (row) { Object.assign(row, { amount: o.amount !== undefined ? o.amount : row.amount, category: o.category || row.category, merchant: o.merchant !== undefined ? o.merchant : row.merchant, manual: true }); }
-    rebuildMonths();
-    renderAll();
-    var f = $("f-" + id);
-    if (f) { f.classList.add("on"); setTimeout(function () { f.classList.remove("on"); }, 1400); }
-    status("Saved locally.", "ok");
   }
 
-  function hideRow(id) {
-    var over = overrides();
-    var o = over[id] || {};
-    o.ignored = true;
-    o.updatedAt = new Date().toISOString();
-    over[id] = o;
-    store(LS.over, over);
-    ROWS = ROWS.filter(function (r) { return r.id !== id; });
-    rebuildMonths();
-    renderAll();
-    status("Row hidden. It stays out of the totals and out of future syncs.", "ok");
+  async function hideRow(id) {
+    try {
+      await patchRow(id, { ignored: true });
+      STATE.rows = STATE.rows.filter(function (r) { return r.id !== id; });
+      rebuildMonths();
+      ROWS = STATE.rows.filter(function (r) { return r.date.slice(0, 7) === CURRENT; });
+      renderAll();
+      status("Row hidden. It stays out of the totals on every device.", "ok");
+    } catch (e) {
+      status("Could not hide: " + e.message, "err");
+    }
   }
 
-  /* ---------------------------------------------------------------- flow */
-  async function loadMonth(key) {
-    CURRENT = key || CURRENT;
-    ROWS = rowsFor(CURRENT);
-    var cache = read(LS.rows, {});
-    var meta = cache[CURRENT];
-    $("syncmeta").innerHTML = meta
-      ? "synced<br>" + new Date(meta.at).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })
-      : "not synced yet";
-    renderAll();
+  /* ---------------------------------------------------------------- boot */
+  async function boot() {
+    var session = STATE.session;
+    STATE.gmailToken = session.provider_token || null;
+    showApp(session);
+    try {
+      await loadAll();
+      if (!STATE.gmailToken) status("Signed in, but Google did not return a Gmail token — click Reconnect Google.", "err");
+    } catch (e) {
+      status(e.message, "err");
+    }
+    if (!STATE.booted) {
+      STATE.booted = true;
+      STATE.sb.channel("tx-live")
+        .on("postgres_changes", { event: "*", schema: "public", table: TABLE }, function () {
+          clearTimeout(STATE.reloadTimer);
+          STATE.reloadTimer = setTimeout(function () { loadAll(true).then(renderAll).catch(function () {}); }, 600);
+        })
+        .subscribe();
+    }
   }
 
-  function openSetup() {
+  async function start() {
+    STATE.cfg = readConfig();
+    if (!STATE.cfg) { showLogin(); openSetup(true); return; }
+    if (!window.supabase || !window.supabase.createClient) {
+      status("Supabase library did not load. Check your connection and reload.", "err");
+      return;
+    }
+    STATE.sb = window.supabase.createClient(STATE.cfg.url, STATE.cfg.key);
+
+    STATE.sb.auth.onAuthStateChange(function (event, session) {
+      if (session) { STATE.session = session; if (!STATE.booted) boot(); }
+      else { STATE.session = null; showLogin(); }
+    });
+
+    var res = await STATE.sb.auth.getSession();
+    if (res.data && res.data.session) {
+      STATE.session = res.data.session;
+      await boot();
+    } else {
+      showLogin();
+    }
+  }
+
+  function openSetup(force) {
     $("setup").classList.add("open");
-    $("clientIdInput").value = STATE.clientId || "";
+    if (STATE.cfg) { $("sbUrl").value = STATE.cfg.url; $("sbKey").value = STATE.cfg.key; }
+    if (force) $("setupClose").style.display = "none";
   }
 
   function init() {
-    loadClientId();
-    var cache = read(LS.rows, {});
-    var keys = Object.keys(cache).sort();
-    CURRENT = keys.length ? keys[keys.length - 1] : new Date().toISOString().slice(0, 7);
-    rebuildMonths();
-    loadMonth(CURRENT);
-
+    $("loginBtn").onclick = signIn;
+    $("signOutBtn").onclick = signOut;
+    $("reconnectBtn").onclick = signIn;
+    $("syncBtn").onclick = function () { syncMonth(CURRENT || latestMonth()); };
+    $("setupBtn").onclick = function () { openSetup(false); };
+    $("setupClose").onclick = function () { $("setup").classList.remove("open"); };
+    $("cfgSave").onclick = function () {
+      var url = $("sbUrl").value.trim(), key = $("sbKey").value.trim();
+      if (!url || !key) { status("Both the project URL and the anon key are needed.", "err"); return; }
+      saveConfig(url, key);
+      location.reload();
+    };
     $("q").oninput = function (e) { filterQ = e.target.value.trim().toLowerCase(); renderTable(); };
     $("catFilter").onchange = function (e) { filterCat = e.target.value; renderTable(); };
-    $("syncBtn").onclick = function () { syncMonth(CURRENT); };
-    $("setupBtn").onclick = openSetup;
-    $("setupClose").onclick = function () { $("setup").classList.remove("open"); };
-    $("clientSave").onclick = function () {
-      var v = $("clientIdInput").value.trim();
-      if (!v) { status("Paste a client ID first.", "err"); return; }
-      localStorage.setItem(LS.clientId, v);
-      STATE.clientId = v;
-      $("setup").classList.remove("open");
-      status("Client ID saved. Click Sync Gmail.", "ok");
-    };
     EP.CAT_NAMES.forEach(function (c) {
       var o = document.createElement("option"); o.value = c; o.textContent = c;
       $("catFilter").appendChild(o);
     });
     $("version").textContent = "v" + VERSION;
-    if (!STATE.clientId) { openSetup(); status("One-time setup: paste a Google OAuth client ID, then Sync.", ""); }
+    start().catch(function (e) { status("Startup failed: " + e.message, "err"); });
   }
 
   document.addEventListener("DOMContentLoaded", init);
