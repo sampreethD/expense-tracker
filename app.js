@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-  var VERSION = "4.0.0";
+  var VERSION = "4.1.0";
   var SCOPES = "https://www.googleapis.com/auth/gmail.readonly";
   var LS = { clientId: "expense_client_id", month: "expense_month", pending: "expense_pending_sync" };
   var MONTH_NAMES = ["January","February","March","April","May","June","July","August","September","October","November","December"];
@@ -245,6 +245,57 @@
     } finally {
       STATE.syncing = false;
       btn.disabled = false; btn.textContent = "Sync Gmail";
+    }
+  }
+
+  async function syncAll() {
+    if (STATE.syncing) return;
+    STATE.syncing = true;
+    var btn = $("syncAllBtn");
+    btn.disabled = true; btn.textContent = "Syncing…";
+    try {
+      await ensureToken(true);
+      var year = new Date().getFullYear();
+      var nowMonth = new Date().getMonth() + 1;
+      var total = 0, saved = 0, months = 0;
+      for (var m = 1; m <= nowMonth; m++) {
+        var key = year + "-" + String(m).padStart(2, "0");
+        status("Reading " + key + "… (" + m + " of " + nowMonth + ")");
+        var fresh;
+        try {
+          fresh = await fetchMonthFromGmail(key);
+        } catch (e) {
+          status("Stopped at " + key + ": " + e.message, "err");
+          break;
+        }
+        total += fresh.length;
+        months++;
+        var payload = fresh.filter(function (r) {
+          var existing = STATE.rows[r.id];
+          return !(existing && existing.manual);
+        }).map(function (r) {
+          return {
+            id: r.id, date: r.date, amount: r.amount, type: r.type, merchant: r.merchant,
+            category: r.category, account: r.account, method: r.method, ref: r.ref, subject: r.subject
+          };
+        });
+        if (payload.length) {
+          status("Saving " + payload.length + " transactions from " + key + "…");
+          await api("", { method: "POST", body: JSON.stringify({ rows: payload }) });
+          saved += payload.length;
+        }
+      }
+      await loadAll();
+      CURRENT = CURRENT || latestMonth();
+      ROWS = rowsFor(CURRENT);
+      renderAll();
+      status("Synced " + months + " months: " + total + " transactions found, " + saved + " saved. " +
+        Object.keys(STATE.rows).length + " in the database.", "ok");
+    } catch (e) {
+      status("Sync failed: " + e.message, "err");
+    } finally {
+      STATE.syncing = false;
+      btn.disabled = false; btn.textContent = "Sync year";
     }
   }
 
@@ -523,6 +574,7 @@
       catch (e) { status("Could not refresh: " + e.message, "err"); }
     };
     $("syncBtn").onclick = function () { syncMonth(CURRENT || latestMonth()); };
+    $("syncAllBtn").onclick = syncAll;
     $("setupBtn").onclick = function () { openSetup(false); };
     $("setupBtnLogin").onclick = function () { openSetup(true); };
     $("setupClose").onclick = function () { $("setup").classList.remove("open"); };
